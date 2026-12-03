@@ -44,6 +44,7 @@ MONGO_URI = os.environ.get(
 )
 DB_NAME = os.environ.get("DB_NAME", "FcsonicBotDB")
 
+RENDER_RAM_LIMIT_MB = 512.0
 DOWNLOAD_DIR = "rename_temp"
 DEFAULT_THUMB_PATH = os.path.join(DOWNLOAD_DIR, "default_thumb.jpg")
 PREFIX = "[FC] "
@@ -119,7 +120,7 @@ async def start_cmd(client, message):
         f"📦 **Pending Queue:** `{upload_queue.qsize()}` files\n\n"
         "• `/setthumb` — Permanent thumbnail set ചെയ്യാൻ\n"
         "• `/status` — Queue & thumb status\n"
-        "• `/stats` — RAM, CPU, Disk, Queue stats\n"
+        "• `/stats` — RAM (`%`), CPU, Disk, Queue stats\n"
         "• `/stop` — നിലവിലെ പ്രോസസ്സ് നിർത്താൻ\n"
         "• `/clearqueue` — Pending queue ക്ലിയർ ചെയ്യാൻ"
     )
@@ -140,11 +141,12 @@ async def status_cmd(client, message):
 async def stats_cmd(client, message):
     proc = psutil.Process(os.getpid())
     ram_mb = proc.memory_info().rss / (1024 * 1024)
+    ram_limit_pct = (ram_mb / RENDER_RAM_LIMIT_MB) * 100
     cpu_pct = psutil.cpu_percent(interval=0.2)
     disk_free_mb = shutil.disk_usage(DOWNLOAD_DIR).free / (1024 * 1024)
     await message.reply_text(
         "🖥️ **Bot & Container Stats**\n\n"
-        f"- Bot RAM Usage: `{ram_mb:.1f} MB / 512 MB` (Free tier)\n"
+        f"- Bot RAM Usage: `{ram_mb:.1f} MB / {RENDER_RAM_LIMIT_MB:.0f} MB ({ram_limit_pct:.1f}%)`\n"
         f"- CPU Usage: `{cpu_pct:.1f}%`\n"
         f"- Temp Disk Free: `{disk_free_mb:.1f} MB`\n"
         f"- Queue Pending: `{upload_queue.qsize()} files`"
@@ -159,7 +161,7 @@ async def stop_cmd(client, message):
     cleared = 0
     while not upload_queue.empty():
         try:
-            job = upload_queue.get_nowait()
+            upload_queue.get_nowait()
             upload_queue.task_done()
             cleared += 1
         except asyncio.QueueEmpty:
@@ -269,7 +271,6 @@ async def download_with_guard(source_msg, renamed_path: str, status_msg, new_nam
             raise
         except Exception as err:
             last_err = err
-            # If connection drops repeatedly, don't spin endlessly
             if "ConnectionResetError" in repr(err) or "Session stopped" in str(err):
                 await asyncio.sleep(2)
 
