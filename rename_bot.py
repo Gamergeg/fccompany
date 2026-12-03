@@ -1,11 +1,14 @@
 import asyncio
+import base64
 import os
 import re
+import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 from pyrogram import Client, filters
 from pymongo import MongoClient
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -25,6 +28,7 @@ def start_health_server():
 
 
 start_health_server()
+
 # ---------------- CONFIG ----------------
 API_ID = 33010025
 API_HASH = "913a04cfbc16b90e1065a9eaf172437e"
@@ -36,7 +40,6 @@ MONGO_URI = "mongodb+srv://Netflixpro:387919123@bot0.kufzhla.mongodb.net/?retryW
 DB_NAME = "FcsonicBotDB"
 
 DOWNLOAD_DIR = "rename_temp"
-DEFAULT_THUMB_PATH = os.path.join(DOWNLOAD_DIR, "default_thumb.jpg")
 PREFIX = "[FC] "
 # ----------------------------------------
 
@@ -45,6 +48,8 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client[DB_NAME]
 files_col = db["files"]
+thumb_col = db["permanent_thumb"]
+clean_words_col = db["clean_words"]
 
 rename_bot = Client(
     "RenameUploadBot",
@@ -65,8 +70,49 @@ user_states = {}
 upload_queue: asyncio.Queue = asyncio.Queue()
 
 
+def has_permanent_thumb() -> bool:
+    doc = thumb_col.find_one({"_id": "default_thumb"}, {"_id": 1, "data": 1})
+    return bool(doc and doc.get("data"))
+
+
+def save_permanent_thumb_to_db(jpg_bytes: bytes):
+    encoded = base64.b64encode(jpg_bytes).decode("utf-8")
+    thumb_col.update_one(
+        {"_id": "default_thumb"},
+        {"$set": {"data": encoded}},
+        upsert=True,
+    )
+
+
+def get_temp_thumb_file() -> str | None:
+    doc = thumb_col.find_one({"_id": "default_thumb"})
+    if not doc or not doc.get("data"):
+        return None
+    raw = base64.b64decode(doc["data"].encode("utf-8"))
+    fd, tmp_path = tempfile.mkstemp(suffix=".jpg", dir=DOWNLOAD_DIR)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    return tmp_path
+
+
+def get_clean_words() -> list[str]:
+    docs = list(clean_words_col.find({}, {"_id": 0, "word": 1}))
+    return [d["word"] for d in docs if d.get("word")]
+
+
+def clean_unwanted_words(name: str) -> str:
+    words = get_clean_words()
+    result = name
+    for w in words:
+        result = re.sub(re.escape(w), "", result, flags=re.IGNORECASE)
+    result = re.sub(r"\s{2,}", " ", result)
+    result = re.sub(r"\s+([._-])", r"\1", result)
+    return result.strip(" .-_")
+
+
 def prepend_prefix_keep_name(orig_name: str, fallback_ext: str = ".mkv") -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|]+', "", (orig_name or "")).strip()
+    cleaned_words = clean_unwanted_words(orig_name or "")
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "", cleaned_words).strip()
     if not cleaned:
         cleaned = f"movie{fallback_ext}"
 
@@ -82,7 +128,7 @@ def prepend_prefix_keep_name(orig_name: str, fallback_ext: str = ".mkv") -> str:
 
 def cleanup_files(*paths):
     for p in paths:
-        if p and os.path.abspath(p) != os.path.abspath(DEFAULT_THUMB_PATH) and os.path.exists(p):
+        if p and os.path.exists(p):
             try:
                 os.remove(p)
             except Exception:
@@ -123,26 +169,30 @@ def make_progress_callback(loop: asyncio.AbstractEventLoop, status_msg, label: s
 @rename_bot.on_message(filters.private & filters.command("start"))
 async def start_cmd(client, message):
     user_states.pop(message.from_user.id, None)
-    thumb_ok = os.path.exists(DEFAULT_THUMB_PATH)
+    thumb_ok = has_permanent_thumb()
     q_size = upload_queue.qsize()
+    clean_count = len(get_clean_words())
     await message.reply_text(
         "🎬 **Movie Rename & Upload Bot**\n\n"
-        f"🏷️ **Prefix:** `{PREFIX.strip()}` (original name maattilla)\n"
-        f"🖼️ **Permanent Thumb:** {'✅ Saved (maattunnathu vare ithu thanne)' if thumb_ok else '❌ Set cheyyuka (`/setthumb`)'}\n"
+        f"🏷️ **Prefix:** `{PREFIX.strip()}`\n"
+        f"🧹 **Ban/Clean Words:** `{clean_count}` active\n"
+        f"🖼️ **Permanent Thumb:** {'✅ Saved in DB (permanent)' if thumb_ok else '❌ Set cheyyuka (`/setthumb`)'}\n"
         f"📦 **Pending Queue:** `{q_size}` files\n\n"
         "• Oru file-o kure files-o forward/send cheyyuka—live `[%]` progress-oote rename cheythu DB Channel-il upload cheyyum!\n"
         "• Permanent image set/change cheyyaan: `/setthumb`\n"
+        "• Ban/unwanted word add/remove cheyyaan: `/addclean <word>`, `/delclean <word>`, `/cleanlist`\n"
         "• Queue status nokkaan: `/status`"
     )
 
 
 @rename_bot.on_message(filters.private & filters.command("status"))
 async def status_cmd(client, message):
-    thumb_ok = os.path.exists(DEFAULT_THUMB_PATH)
+    thumb_ok = has_permanent_thumb()
     await message.reply_text(
         f"📊 **Bot Status**\n"
         f"• Pending Queue: `{upload_queue.qsize()}` files\n"
-        f"• Permanent Thumb: {'✅ Active' if thumb_ok else '❌ Not set'}"
+        f"• Permanent Thumb: {'✅ Active (DB)' if thumb_ok else '❌ Not set'}\n"
+        f"• Clean Words: `{len(get_clean_words())}`"
     )
 
 
@@ -151,8 +201,44 @@ async def set_thumb_cmd(client, message):
     user_states[message.from_user.id] = {"mode": "await_set_thumb"}
     await message.reply_text(
         "🖼️ Puthiya permanent thumbnail **photo** ayakkuka.\n"
-        "*(Oru vattam save aakkiyaal pinne `/setthumb` vilichu maattunnathu vare ithu thanne nilkkum.)*"
+        "*(MongoDB-il permanent aayi save aakum—Render restart/redeploy cheythaalum maayilla.)*"
     )
+
+
+@rename_bot.on_message(filters.private & filters.command("addclean"))
+async def add_clean_cmd(client, message):
+    if len(message.command) < 2:
+        await message.reply_text("Usage: `/addclean word_or_tag`")
+        return
+    word = message.text.split(None, 1)[1].strip()
+    if not word:
+        await message.reply_text("Usage: `/addclean word_or_tag`")
+        return
+    clean_words_col.update_one({"word": word}, {"$set": {"word": word}}, upsert=True)
+    await message.reply_text(f"✅ Ban/clean list-il ചേർത്തു: `{word}`")
+
+
+@rename_bot.on_message(filters.private & filters.command("delclean"))
+async def del_clean_cmd(client, message):
+    if len(message.command) < 2:
+        await message.reply_text("Usage: `/delclean word_or_tag`")
+        return
+    word = message.text.split(None, 1)[1].strip()
+    res = clean_words_col.delete_one({"word": word})
+    if res.deleted_count:
+        await message.reply_text(f"🗑️ Ban/clean list-ൽ നിന്ന് നീക്കി: `{word}`")
+    else:
+        await message.reply_text(f"⚠️ List-ൽ `{word}` കണ്ടില്ല.")
+
+
+@rename_bot.on_message(filters.private & filters.command("cleanlist"))
+async def clean_list_cmd(client, message):
+    words = get_clean_words()
+    if not words:
+        await message.reply_text("📭 Clean words list خالی ആണ്. `/addclean <word>` ഉപയോഗിച്ച് ചേർക്കാം.")
+        return
+    formatted = "\n".join(f"• `{w}`" for w in words)
+    await message.reply_text(f"🧹 **Ban / Clean Words List:**\n{formatted}")
 
 
 @rename_bot.on_message(filters.private & filters.photo)
@@ -164,7 +250,7 @@ async def receive_photo(client, message):
         await message.reply_text("ℹ️ Permanent image maattaan `/setthumb` adichittu photo ayakkuka.")
         return
 
-    status_msg = await message.reply_text("🖼️ Permanent thumbnail save cheyyunnu...")
+    status_msg = await message.reply_text("🖼️ Permanent thumbnail MongoDB-il save cheyyunnu...")
     temp_new_thumb = os.path.join(DOWNLOAD_DIR, f"new_thumb_{user_id}_{message.id}.jpg")
     try:
         downloaded_thumb = await message.download(file_name=temp_new_thumb)
@@ -172,21 +258,18 @@ async def receive_photo(client, message):
             await status_msg.edit_text("❌ Thumbnail download cheyyaan pattiyilla.")
             return
 
-        if os.path.exists(DEFAULT_THUMB_PATH):
-            try:
-                os.remove(DEFAULT_THUMB_PATH)
-            except Exception:
-                pass
+        with open(downloaded_thumb, "rb") as f:
+            save_permanent_thumb_to_db(f.read())
 
-        os.replace(downloaded_thumb, DEFAULT_THUMB_PATH)
         user_states.pop(user_id, None)
         await status_msg.edit_text(
-            "✅ **Permanent thumbnail save aayi!**\n"
-            "Ini ningal `/setthumb` vilichu change cheyyunnathu vare ella files-inum ee same image thanne verum."
+            "✅ **Permanent thumbnail MongoDB-il save aayi!**\n"
+            "Ini Render restart/redeploy cheythaalum ithu maayilla."
         )
     except Exception as e:
-        cleanup_files(temp_new_thumb)
         await status_msg.edit_text(f"❌ Thumbnail save cheyyaan error vannu: `{e}`")
+    finally:
+        cleanup_files(temp_new_thumb)
 
 
 @rename_bot.on_message(filters.private & (filters.document | filters.video))
@@ -221,7 +304,7 @@ async def worker_loop(client: Client):
         chat_id = job["reply_chat_id"]
         new_name = job["final_name"]
         renamed_path = os.path.join(DOWNLOAD_DIR, f"{source_msg.id}_{new_name}")
-        thumb_path = DEFAULT_THUMB_PATH if os.path.exists(DEFAULT_THUMB_PATH) else None
+        thumb_path = get_temp_thumb_file()
 
         status_msg = None
         try:
@@ -299,14 +382,14 @@ async def worker_loop(client: Client):
                 except Exception:
                     pass
         finally:
-            cleanup_files(renamed_path)
+            cleanup_files(renamed_path, thumb_path)
             upload_queue.task_done()
 
 
 async def main():
     await rename_bot.start()
     worker_task = asyncio.create_task(worker_loop(rename_bot))
-    print("🚀 Rename & Upload Bot running (Queue + Permanent Thumb + Live % active)...")
+    print("🚀 Rename & Upload Bot running (Queue + DB Permanent Thumb + Ban Words + Live % active)...")
     try:
         await asyncio.Event().wait()
     finally:
