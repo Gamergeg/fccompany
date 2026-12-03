@@ -79,6 +79,37 @@ cancel_current_job = False
 active_task: asyncio.Task | None = None
 clean_words_cache: list[str] = []
 
+# Tracks active file progress for /stats without spamming message edits
+current_job_info = {
+    "active": False,
+    "file_name": None,
+    "stage": "Idle",
+    "percent": 0.0,
+}
+
+
+def update_job_progress(file_name: str | None, stage: str, percent: float, active: bool = True):
+    current_job_info["active"] = active
+    current_job_info["file_name"] = file_name
+    current_job_info["stage"] = stage
+    current_job_info["percent"] = max(0.0, min(100.0, round(percent, 1)))
+
+
+def reset_job_progress():
+    current_job_info["active"] = False
+    current_job_info["file_name"] = None
+    current_job_info["stage"] = "Idle"
+    current_job_info["percent"] = 0.0
+
+
+def make_transfer_progress_cb(file_name: str, stage_label: str, base_pct: float, span_pct: float):
+    def _cb(current: int, total: int):
+        if total and total > 0:
+            ratio = current / total
+            pct = base_pct + (ratio * span_pct)
+            update_job_progress(file_name, stage_label, pct, active=True)
+    return _cb
+
 
 def load_clean_words() -> list[str]:
     global clean_words_cache
@@ -126,7 +157,6 @@ def apply_clean_words_and_prefix(orig_name: str, fallback_ext: str = ".mkv") -> 
     if not ext:
         ext = fallback_ext
 
-    # Strip existing [FC] if present so clean words apply cleanly, then re-add once
     stem = re.sub(r"^\[FC\]\s*", "", stem, flags=re.IGNORECASE).strip()
 
     for word in clean_words_cache:
@@ -134,7 +164,6 @@ def apply_clean_words_and_prefix(orig_name: str, fallback_ext: str = ".mkv") -> 
             pattern = re.compile(re.escape(word), flags=re.IGNORECASE)
             stem = pattern.sub(" ", stem)
 
-    # Collapse extra spaces/dots/dashes cleanly
     stem = re.sub(r"\s{2,}", " ", stem).strip(" .-_")
     if not stem:
         stem = "movie"
@@ -172,7 +201,7 @@ async def start_cmd(client, message):
         "• `/cleanlist` — Clean words ലിസ്റ്റ് കാണാൻ\n"
         "• `/setthumb` — Permanent thumbnail set ചെയ്യാൻ\n"
         "• `/status` — Queue & thumb status\n"
-        "• `/stats` — RAM (`%`), CPU, Disk, Queue stats\n"
+        "• `/stats` — Active file `%`, RAM, CPU, Disk stats\n"
         "• `/stop` — നിലവിലെ പ്രോസസ്സ് നിർത്താൻ\n"
         "• `/clearqueue` — Pending queue ക്ലിയർ ചെയ്യാൻ"
     )
@@ -232,8 +261,19 @@ async def stats_cmd(client, message):
     ram_limit_pct = (ram_mb / RENDER_RAM_LIMIT_MB) * 100
     cpu_pct = psutil.cpu_percent(interval=0.2)
     disk_free_mb = shutil.disk_usage(DOWNLOAD_DIR).free / (1024 * 1024)
+
+    if current_job_info["active"] and current_job_info["file_name"]:
+        job_section = (
+            f"🎬 **Active File:** `{current_job_info['file_name']}`\n"
+            f"⚙️ **Stage:** `{current_job_info['stage']}`\n"
+            f"📈 **Progress:** `{current_job_info['percent']:.1f}%`\n\n"
+        )
+    else:
+        job_section = "🎬 **Active File:** `None (Idle)`\n📈 **Progress:** `0.0%`\n\n"
+
     await message.reply_text(
-        "🖥️ **Bot & Container Stats**\n\n"
+        "🖥️ **Bot & Process Stats**\n\n"
+        f"{job_section}"
         f"- Bot RAM Usage: `{ram_mb:.1f} MB / {RENDER_RAM_LIMIT_MB:.0f} MB ({ram_limit_pct:.1f}%)`\n"
         f"- CPU Usage: `{cpu_pct:.1f}%`\n"
         f"- Temp Disk Free: `{disk_free_mb:.1f} MB`\n"
@@ -249,7 +289,7 @@ async def stop_cmd(client, message):
     cleared = 0
     while not upload_queue.empty():
         try:
-            upload_queue.get_nowait()
+            job = upload_queue.get_nowait()
             upload_queue.task_done()
             cleared += 1
         except asyncio.QueueEmpty:
@@ -258,6 +298,7 @@ async def stop_cmd(client, message):
     if active_task and not active_task.done():
         active_task.cancel()
 
+    reset_job_progress()
     await message.reply_text(
         f"🛑 **Stopped!** Active task cancel ചെയ്തു, pending queue-ലെ `{cleared}` files ഒഴിവാക്കി."
     )
@@ -337,21 +378,26 @@ async def enqueue_media(client, message):
 
 async def download_with_guard(source_msg, renamed_path: str, status_msg, new_name: str) -> str | None:
     last_err = None
+    dl_cb = make_transfer_progress_cb(new_name, "Downloading (Rename & Fetch)", base_pct=10.0, span_pct=40.0)
+
     for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
         if cancel_current_job:
             return None
 
         cleanup_files(renamed_path)
+        update_job_progress(new_name, f"Downloading (Attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS})", 10.0, active=True)
+
         try:
             if attempt > 1:
                 await status_msg.edit_text(f"⬇️ **Retry ({attempt}/{MAX_DOWNLOAD_ATTEMPTS}):** `{new_name}`")
                 await asyncio.sleep(3)
 
             downloaded = await asyncio.wait_for(
-                source_msg.download(file_name=renamed_path),
+                source_msg.download(file_name=renamed_path, progress=dl_cb),
                 timeout=DOWNLOAD_TIMEOUT_SEC,
             )
             if downloaded and os.path.exists(downloaded):
+                update_job_progress(new_name, "Downloaded & Renamed", 50.0, active=True)
                 return downloaded
         except asyncio.TimeoutError:
             last_err = TimeoutError(f"Download timed out after {DOWNLOAD_TIMEOUT_SEC}s")
@@ -379,6 +425,7 @@ async def process_single_job(client: Client, job: dict):
 
     status_msg = None
     try:
+        update_job_progress(new_name, "Renamed & Preparing Download", 5.0, active=True)
         status_msg = await client.send_message(chat_id, f"⬇️ **Download ചെയ്യുന്നു:** `{new_name}`")
 
         downloaded = await download_with_guard(source_msg, renamed_path, status_msg, new_name)
@@ -392,15 +439,20 @@ async def process_single_job(client: Client, job: dict):
                 await status_msg.edit_text(f"❌ Download failed: `{new_name}`")
             return
 
+        update_job_progress(new_name, "Uploading to DB Channel", 50.0, active=True)
         await status_msg.edit_text(f"⬆️ **DB Channel-ലേക്ക് upload ചെയ്യുന്നു:** `{new_name}`")
+
+        ul_cb = make_transfer_progress_cb(new_name, "Uploading to DB Channel", base_pct=50.0, span_pct=45.0)
         sent_msg = await client.send_document(
             chat_id=DB_CHANNEL_ID,
             document=downloaded,
             file_name=new_name,
             thumb=thumb_path,
             caption=new_name,
+            progress=ul_cb,
         )
 
+        update_job_progress(new_name, "Indexing in MongoDB", 96.0, active=True)
         doc = sent_msg.document
         if doc:
             title_clean = os.path.splitext(new_name)[0]
@@ -420,6 +472,7 @@ async def process_single_job(client: Client, job: dict):
                 upsert=True,
             )
 
+        update_job_progress(new_name, "Completed", 100.0, active=True)
         await status_msg.edit_text(
             f"✅ **Done:** `{new_name}`\n"
             f"🖼️ **Thumb:** {'Permanent thumb applied' if thumb_path else 'None'}\n"
@@ -440,6 +493,7 @@ async def process_single_job(client: Client, job: dict):
     finally:
         cleanup_files(renamed_path)
         cancel_current_job = False
+        reset_job_progress()
 
 
 async def worker_loop(client: Client):
