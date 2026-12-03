@@ -4,7 +4,27 @@ import re
 import time
 from pyrogram import Client, filters
 from pymongo import MongoClient
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+start_health_server()
 # ---------------- CONFIG ----------------
 API_ID = 33010025
 API_HASH = "913a04cfbc16b90e1065a9eaf172437e"
