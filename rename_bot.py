@@ -2,13 +2,15 @@ import asyncio
 import base64
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from pyrogram import Client, filters
+import psutil
 from pymongo import MongoClient
+from pyrogram import Client, filters
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -68,6 +70,23 @@ user_states = {}
 
 # Sequential queue for bulk/multiple forwarded files
 upload_queue: asyncio.Queue = asyncio.Queue()
+
+# Stop / job control state
+stop_requested: bool = False
+active_job_task: asyncio.Task | None = None
+active_job_name: str | None = None
+
+
+def drain_pending_queue() -> int:
+    cleared = 0
+    while not upload_queue.empty():
+        try:
+            upload_queue.get_nowait()
+            upload_queue.task_done()
+            cleared += 1
+        except asyncio.QueueEmpty:
+            break
+    return cleared
 
 
 def has_permanent_thumb() -> bool:
@@ -139,7 +158,7 @@ def make_progress_callback(loop: asyncio.AbstractEventLoop, status_msg, label: s
     state = {"last_pct": -10, "last_time": 0.0}
 
     def _progress(current: int, total: int):
-        if not total or total <= 0:
+        if stop_requested or not total or total <= 0:
             return
         pct = int((current * 100) / total)
         now = time.monotonic()
@@ -179,20 +198,66 @@ async def start_cmd(client, message):
         f"🖼️ **Permanent Thumb:** {'✅ Saved in DB (permanent)' if thumb_ok else '❌ Set cheyyuka (`/setthumb`)'}\n"
         f"📦 **Pending Queue:** `{q_size}` files\n\n"
         "• Oru file-o kure files-o forward/send cheyyuka—live `[%]` progress-oote rename cheythu DB Channel-il upload cheyyum!\n"
-        "• Permanent image set/change cheyyaan: `/setthumb`\n"
-        "• Ban/unwanted word add/remove cheyyaan: `/addclean <word>`, `/delclean <word>`, `/cleanlist`\n"
-        "• Queue status nokkaan: `/status`"
+        "• Stop rename & clear queue: `/stop`\n"
+        "• Clear only pending queue: `/clearqueue`\n"
+        "• Permanent image set/change: `/setthumb`\n"
+        "• Ban/unwanted word: `/addclean <word>`, `/delclean <word>`, `/cleanlist`\n"
+        "• Status & Stats: `/status`, `/stats`"
     )
+
+
+@rename_bot.on_message(filters.private & filters.command("stop"))
+async def stop_cmd(client, message):
+    global stop_requested
+    stop_requested = True
+    cleared = drain_pending_queue()
+
+    cancelled_current = False
+    if active_job_task and not active_job_task.done():
+        active_job_task.cancel()
+        cancelled_current = True
+
+    msg = "🛑 **Rename Process Stopped!**\n"
+    if cancelled_current and active_job_name:
+        msg += f"• Active file cancelled: `{active_job_name}`\n"
+    msg += f"• Cleared queued files: `{cleared}`\n"
+    msg += "\n*(Puthiya file ayakkumpol automatic aayi വീണ്ടും start ആകും.)*"
+    await message.reply_text(msg)
+
+
+@rename_bot.on_message(filters.private & filters.command("clearqueue"))
+async def clear_queue_cmd(client, message):
+    cleared = drain_pending_queue()
+    await message.reply_text(f"🧹 **Pending queue cleared:** `{cleared}` files removed.")
 
 
 @rename_bot.on_message(filters.private & filters.command("status"))
 async def status_cmd(client, message):
     thumb_ok = has_permanent_thumb()
+    current_txt = f"`{active_job_name}`" if active_job_name else "None"
     await message.reply_text(
         f"📊 **Bot Status**\n"
+        f"• Active File: {current_txt}\n"
         f"• Pending Queue: `{upload_queue.qsize()}` files\n"
         f"• Permanent Thumb: {'✅ Active (DB)' if thumb_ok else '❌ Not set'}\n"
         f"• Clean Words: `{len(get_clean_words())}`"
+    )
+
+
+@rename_bot.on_message(filters.private & filters.command("stats"))
+async def system_stats_cmd(client, message):
+    process = psutil.Process(os.getpid())
+    ram_mb = process.memory_info().rss / (1024 * 1024)
+    cpu_pct = psutil.cpu_percent(interval=0.5)
+    disk_usage = shutil.disk_usage(DOWNLOAD_DIR)
+    free_mb = disk_usage.free / (1024 * 1024)
+
+    await message.reply_text(
+        "🖥️ **Bot & Container Stats**\n\n"
+        f"• **Bot RAM Usage:** `{ram_mb:.1f} MB` / `512 MB` (Free tier)\n"
+        f"• **CPU Usage:** `{cpu_pct:.1f}%`\n"
+        f"• **Temp Disk Free:** `{free_mb:.1f} MB`\n"
+        f"• **Queue Pending:** `{upload_queue.qsize()}` files"
     )
 
 
@@ -274,6 +339,9 @@ async def receive_photo(client, message):
 
 @rename_bot.on_message(filters.private & (filters.document | filters.video))
 async def enqueue_media(client, message):
+    global stop_requested
+    stop_requested = False
+
     media = message.document or message.video
     orig_name = getattr(media, "file_name", None) or "movie.mkv"
     file_size = getattr(media, "file_size", 0) or 0
@@ -296,100 +364,133 @@ async def enqueue_media(client, message):
     )
 
 
+async def _run_single_job(client: Client, loop: asyncio.AbstractEventLoop, job: dict):
+    global active_job_name
+    source_msg = job["source_msg"]
+    chat_id = job["reply_chat_id"]
+    new_name = job["final_name"]
+    active_job_name = new_name
+
+    renamed_path = os.path.join(DOWNLOAD_DIR, f"{source_msg.id}_{new_name}")
+    thumb_path = get_temp_thumb_file()
+    status_msg = None
+
+    try:
+        status_msg = await client.send_message(
+            chat_id,
+            f"⬇️ **Download cheyyunnu: `0%`**\n`[░░░░░░░░░░]`\n📄 `{new_name}`"
+        )
+
+        dl_progress = make_progress_callback(loop, status_msg, "⬇️ **Download cheyyunnu**", new_name)
+
+        downloaded = None
+        for attempt in range(1, 5):
+            if stop_requested:
+                raise asyncio.CancelledError()
+            try:
+                if attempt > 1:
+                    await status_msg.edit_text(
+                        f"⬇️ **Retry ({attempt}/4):** `{new_name}`"
+                    )
+                    await asyncio.sleep(3)
+                downloaded = await source_msg.download(
+                    file_name=renamed_path,
+                    progress=dl_progress,
+                )
+                if downloaded and os.path.exists(downloaded):
+                    break
+            except asyncio.CancelledError:
+                raise
+            except Exception as dl_err:
+                if attempt == 4:
+                    raise dl_err
+
+        if stop_requested:
+            raise asyncio.CancelledError()
+
+        if not downloaded or not os.path.exists(downloaded):
+            await status_msg.edit_text(f"❌ Download failed: `{new_name}`")
+            return
+
+        await status_msg.edit_text(
+            f"⬆️ **DB Channel-il upload cheyyunnu: `0%`**\n`[░░░░░░░░░░]`\n📄 `{new_name}`"
+        )
+        ul_progress = make_progress_callback(loop, status_msg, "⬆️ **Upload cheyyunnu**", new_name)
+
+        sent_msg = await client.send_document(
+            chat_id=DB_CHANNEL_ID,
+            document=downloaded,
+            file_name=new_name,
+            thumb=thumb_path,
+            caption=new_name,
+            progress=ul_progress,
+        )
+
+        doc = sent_msg.document
+        if doc:
+            title_clean = os.path.splitext(new_name)[0]
+            files_col.update_one(
+                {"file_unique_id": doc.file_unique_id},
+                {
+                    "$set": {
+                        "file_id": doc.file_id,
+                        "file_unique_id": doc.file_unique_id,
+                        "title": title_clean,
+                        "file_name": new_name,
+                        "file_size": doc.file_size or 0,
+                        "db_channel_id": DB_CHANNEL_ID,
+                        "db_message_id": sent_msg.id,
+                    }
+                },
+                upsert=True,
+            )
+
+        await status_msg.edit_text(
+            f"✅ **Done (`100%`):** `{new_name}`\n"
+            f"🖼️ **Thumb:** {'Permanent thumb applied' if thumb_path else 'None'}\n"
+            f"🗄️ **DB Indexed**"
+        )
+    except asyncio.CancelledError:
+        if status_msg:
+            try:
+                await status_msg.edit_text(f"🛑 **Stopped / Cancelled:** `{new_name}`")
+            except Exception:
+                pass
+        raise
+    except Exception as e:
+        if status_msg:
+            try:
+                await status_msg.edit_text(f"❌ **Error (`{new_name}`):** `{e}`")
+            except Exception:
+                pass
+    finally:
+        cleanup_files(renamed_path, thumb_path)
+        active_job_name = None
+
+
 async def worker_loop(client: Client):
+    global active_job_task
     loop = asyncio.get_running_loop()
     while True:
         job = await upload_queue.get()
-        source_msg = job["source_msg"]
-        chat_id = job["reply_chat_id"]
-        new_name = job["final_name"]
-        renamed_path = os.path.join(DOWNLOAD_DIR, f"{source_msg.id}_{new_name}")
-        thumb_path = get_temp_thumb_file()
+        if stop_requested:
+            upload_queue.task_done()
+            continue
 
-        status_msg = None
+        active_job_task = asyncio.create_task(_run_single_job(client, loop, job))
         try:
-            status_msg = await client.send_message(
-                chat_id,
-                f"⬇️ **Download cheyyunnu: `0%`**\n`[░░░░░░░░░░]`\n📄 `{new_name}`"
-            )
-
-            dl_progress = make_progress_callback(loop, status_msg, "⬇️ **Download cheyyunnu**", new_name)
-
-            downloaded = None
-            for attempt in range(1, 5):
-                try:
-                    if attempt > 1:
-                        await status_msg.edit_text(
-                            f"⬇️ **Retry ({attempt}/4):** `{new_name}`"
-                        )
-                        await asyncio.sleep(3)
-                    downloaded = await source_msg.download(
-                        file_name=renamed_path,
-                        progress=dl_progress,
-                    )
-                    if downloaded and os.path.exists(downloaded):
-                        break
-                except Exception as dl_err:
-                    if attempt == 4:
-                        raise dl_err
-
-            if not downloaded or not os.path.exists(downloaded):
-                await status_msg.edit_text(f"❌ Download failed: `{new_name}`")
-                continue
-
-            await status_msg.edit_text(
-                f"⬆️ **DB Channel-il upload cheyyunnu: `0%`**\n`[░░░░░░░░░░]`\n📄 `{new_name}`"
-            )
-            ul_progress = make_progress_callback(loop, status_msg, "⬆️ **Upload cheyyunnu**", new_name)
-
-            sent_msg = await client.send_document(
-                chat_id=DB_CHANNEL_ID,
-                document=downloaded,
-                file_name=new_name,
-                thumb=thumb_path,
-                caption=new_name,
-                progress=ul_progress,
-            )
-
-            doc = sent_msg.document
-            if doc:
-                title_clean = os.path.splitext(new_name)[0]
-                files_col.update_one(
-                    {"file_unique_id": doc.file_unique_id},
-                    {
-                        "$set": {
-                            "file_id": doc.file_id,
-                            "file_unique_id": doc.file_unique_id,
-                            "title": title_clean,
-                            "file_name": new_name,
-                            "file_size": doc.file_size or 0,
-                            "db_channel_id": DB_CHANNEL_ID,
-                            "db_message_id": sent_msg.id,
-                        }
-                    },
-                    upsert=True,
-                )
-
-            await status_msg.edit_text(
-                f"✅ **Done (`100%`):** `{new_name}`\n"
-                f"🖼️ **Thumb:** {'Permanent thumb applied' if thumb_path else 'None'}\n"
-                f"🗄️ **DB Indexed**"
-            )
-        except Exception as e:
-            if status_msg:
-                try:
-                    await status_msg.edit_text(f"❌ **Error (`{new_name}`):** `{e}`")
-                except Exception:
-                    pass
+            await active_job_task
+        except asyncio.CancelledError:
+            pass
         finally:
-            cleanup_files(renamed_path, thumb_path)
+            active_job_task = None
             upload_queue.task_done()
 
 
 async def main():
     await rename_bot.start()
     worker_task = asyncio.create_task(worker_loop(rename_bot))
-    print("🚀 Rename & Upload Bot running (Queue + DB Permanent Thumb + Ban Words + Live % active)...")
+    print("🚀 Rename & Upload Bot running (Stop/Queue Control + DB Thumb + Ban Words + Live % + Stats)...")
     try:
         await asyncio.Event().wait()
     finally:
