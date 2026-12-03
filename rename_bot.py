@@ -49,7 +49,6 @@ DOWNLOAD_DIR = "rename_temp"
 DEFAULT_THUMB_PATH = os.path.join(DOWNLOAD_DIR, "default_thumb.jpg")
 PREFIX = "[FC] "
 
-# 1 GB+ files can take longer; bound each attempt so it doesn't hang forever
 DOWNLOAD_TIMEOUT_SEC = 1800  # 30 mins per attempt
 MAX_DOWNLOAD_ATTEMPTS = 2
 MAX_BOT_API_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
@@ -60,6 +59,7 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client[DB_NAME]
 files_col = db["files"]
+clean_words_col = db["clean_words"]
 
 rename_bot = Client(
     "RenameUploadBot",
@@ -77,21 +77,69 @@ user_states = {}
 upload_queue: asyncio.Queue = asyncio.Queue()
 cancel_current_job = False
 active_task: asyncio.Task | None = None
+clean_words_cache: list[str] = []
 
 
-def prepend_prefix_keep_name(orig_name: str, fallback_ext: str = ".mkv") -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|]+', "", (orig_name or "")).strip()
-    if not cleaned:
-        cleaned = f"movie{fallback_ext}"
+def load_clean_words() -> list[str]:
+    global clean_words_cache
+    docs = clean_words_col.find({}, {"word": 1, "_id": 0})
+    words = []
+    for d in docs:
+        w = (d.get("word") or "").strip()
+        if w and w not in words:
+            words.append(w)
+    clean_words_cache = words
+    return clean_words_cache
 
-    _, ext = os.path.splitext(cleaned)
+
+def add_clean_word_db(word: str) -> bool:
+    cleaned_w = word.strip()
+    if not cleaned_w:
+        return False
+    clean_words_col.update_one(
+        {"word_lower": cleaned_w.lower()},
+        {"$set": {"word": cleaned_w, "word_lower": cleaned_w.lower()}},
+        upsert=True,
+    )
+    load_clean_words()
+    return True
+
+
+def del_clean_word_db(word: str) -> bool:
+    cleaned_w = word.strip()
+    if not cleaned_w:
+        return False
+    res = clean_words_col.delete_one({"word_lower": cleaned_w.lower()})
+    load_clean_words()
+    return res.deleted_count > 0
+
+
+load_clean_words()
+
+
+def apply_clean_words_and_prefix(orig_name: str, fallback_ext: str = ".mkv") -> str:
+    raw = re.sub(r'[\\/:*?"<>|]+', "", (orig_name or "")).strip()
+    if not raw:
+        return f"{PREFIX}movie{fallback_ext}"
+
+    stem, ext = os.path.splitext(raw)
     if not ext:
-        cleaned = f"{cleaned}{fallback_ext}"
+        ext = fallback_ext
 
-    if not re.match(r"^\[FC\]\s*", cleaned, flags=re.IGNORECASE):
-        cleaned = f"{PREFIX}{cleaned}"
+    # Strip existing [FC] if present so clean words apply cleanly, then re-add once
+    stem = re.sub(r"^\[FC\]\s*", "", stem, flags=re.IGNORECASE).strip()
 
-    return cleaned
+    for word in clean_words_cache:
+        if word:
+            pattern = re.compile(re.escape(word), flags=re.IGNORECASE)
+            stem = pattern.sub(" ", stem)
+
+    # Collapse extra spaces/dots/dashes cleanly
+    stem = re.sub(r"\s{2,}", " ", stem).strip(" .-_")
+    if not stem:
+        stem = "movie"
+
+    return f"{PREFIX}{stem}{ext}"
 
 
 def cleanup_files(*paths):
@@ -116,8 +164,12 @@ async def start_cmd(client, message):
     await message.reply_text(
         "🎬 **Movie Rename & Upload Bot**\n\n"
         f"🏷️ **Prefix:** `{PREFIX.strip()}`\n"
+        f"🧹 **Clean/Ban Words:** `{len(clean_words_cache)}` active\n"
         f"🖼️ **Permanent Thumb:** {'✅ Active' if thumb_ok else '❌ Not set (`/setthumb`)'}\n"
         f"📦 **Pending Queue:** `{upload_queue.qsize()}` files\n\n"
+        "• `/addclean <word>` — ഒഴിവാക്കേണ്ട word ചേർക്കാൻ\n"
+        "• `/delclean <word>` — Word നീക്കം ചെയ്യാൻ\n"
+        "• `/cleanlist` — Clean words ലിസ്റ്റ് കാണാൻ\n"
         "• `/setthumb` — Permanent thumbnail set ചെയ്യാൻ\n"
         "• `/status` — Queue & thumb status\n"
         "• `/stats` — RAM (`%`), CPU, Disk, Queue stats\n"
@@ -126,12 +178,48 @@ async def start_cmd(client, message):
     )
 
 
+@rename_bot.on_message(filters.private & filters.command("addclean"))
+async def addclean_cmd(client, message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply_text("ℹ️ ഉപയോഗം: `/addclean @MovieShopLinks` അല്ലെങ്കിൽ `/addclean CAMRip`")
+        return
+    word = parts[1].strip()
+    add_clean_word_db(word)
+    await message.reply_text(f"✅ **Clean word added:** `{word}` (Total: `{len(clean_words_cache)}`)")
+
+
+@rename_bot.on_message(filters.private & filters.command("delclean"))
+async def delclean_cmd(client, message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply_text("ℹ️ ഉപയോഗം: `/delclean <word>`")
+        return
+    word = parts[1].strip()
+    removed = del_clean_word_db(word)
+    if removed:
+        await message.reply_text(f"🗑️ **Removed:** `{word}` (Total: `{len(clean_words_cache)}`)")
+    else:
+        await message.reply_text(f"⚠️ `{word}` ലിസ്റ്റിൽ കണ്ടെത്താൻ കഴിഞ്ഞില്ല.")
+
+
+@rename_bot.on_message(filters.private & filters.command("cleanlist"))
+async def cleanlist_cmd(client, message):
+    load_clean_words()
+    if not clean_words_cache:
+        await message.reply_text("🧹 നിലവിൽ clean/ban words ഒന്നും set ചെയ്തിട്ടില്ല.")
+        return
+    formatted = "\n".join(f"• `{w}`" for w in clean_words_cache)
+    await message.reply_text(f"🧹 **Active Clean/Ban Words ({len(clean_words_cache)}):**\n\n{formatted}")
+
+
 @rename_bot.on_message(filters.private & filters.command("status"))
 async def status_cmd(client, message):
     thumb_ok = os.path.exists(DEFAULT_THUMB_PATH)
     await message.reply_text(
         "📊 **Bot Status**\n"
         f"• Pending Queue: `{upload_queue.qsize()}` files\n"
+        f"• Clean Words: `{len(clean_words_cache)}`\n"
         f"• Permanent Thumb: {'✅ Active' if thumb_ok else '❌ Not set'}\n"
         f"• Uptime: `{format_uptime(time.time() - BOT_START_TIME)}`"
     )
@@ -231,7 +319,7 @@ async def enqueue_media(client, message):
     orig_name = getattr(media, "file_name", None) or "movie.mkv"
     file_size = getattr(media, "file_size", 0) or 0
     fallback_ext = ".mp4" if message.video else ".mkv"
-    final_name = prepend_prefix_keep_name(orig_name, fallback_ext)
+    final_name = apply_clean_words_and_prefix(orig_name, fallback_ext)
 
     size_note = ""
     if file_size > MAX_BOT_API_BYTES:
