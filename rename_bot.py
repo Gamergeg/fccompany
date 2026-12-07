@@ -7,11 +7,17 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import psutil
-from pymongo import MongoClient
+from bson.binary import Binary
+from pymongo import MongoClient, ReturnDocument
+
+# Python 3.12+: an event loop must exist before Pyrogram is imported.
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 from pyrogram import Client, filters
 
 
-# ---------------- RENDER HEALTH SERVER ----------------
+# ---------------- HEALTH SERVER ----------------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -31,20 +37,27 @@ def start_health_server():
 start_health_server()
 BOT_START_TIME = time.time()
 
-# ---------------- CONFIG ----------------
-API_ID = int(os.environ.get("API_ID", "33010025"))
-API_HASH = os.environ.get("API_HASH", "913a04cfbc16b90e1065a9eaf172437e")
-RENAME_BOT_TOKEN = os.environ.get("RENAME_BOT_TOKEN", "8695344988:AAHYatzho04zEargQlEaTE8M1TIvymA_xZI")
 
-DB_CHANNEL_ID = int(os.environ.get("DB_CHANNEL_ID", "-1002211915531"))
+# ---------------- CONFIG (ENV ONLY - no secrets in code) ----------------
+def required(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"Environment variable '{name}' is not set.")
+    return value
 
-MONGO_URI = os.environ.get(
-    "MONGO_URI",
-    "mongodb+srv://Netflixpro:387919123@bot0.kufzhla.mongodb.net/?retryWrites=true&w=majority&appName=bot0",
-)
+
+API_ID = int(required("API_ID"))
+API_HASH = required("API_HASH")
+RENAME_BOT_TOKEN = required("RENAME_BOT_TOKEN")
+DB_CHANNEL_ID = int(required("DB_CHANNEL_ID"))
+MONGO_URI = required("MONGO_URI")  # use the SAME Mongo URI + DB_NAME on the supervisor and every worker
 DB_NAME = os.environ.get("DB_NAME", "FcsonicBotDB")
 
-RENDER_RAM_LIMIT_MB = 512.0
+WORKER_NAME = os.environ.get("WORKER_NAME", "")  # optional label shown in the supervisor
+RAM_LIMIT_MB = float(os.environ.get("RAM_LIMIT_MB", "512"))  # your platform's RAM limit (for /stats)
+HEARTBEAT_SEC = 15
+POLL_SEC = 3
+
 DOWNLOAD_DIR = "rename_temp"
 DEFAULT_THUMB_PATH = os.path.join(DOWNLOAD_DIR, "default_thumb.jpg")
 PREFIX = "[FC] "
@@ -56,10 +69,19 @@ MAX_BOT_API_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-mongo_client = MongoClient(MONGO_URI)
+mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=20000)
 db = mongo_client[DB_NAME]
 files_col = db["files"]
 clean_words_col = db["clean_words"]
+jobs_col = db["rename_jobs"]
+workers_col = db["rename_workers"]
+settings_col = db["rename_settings"]
+
+try:
+    jobs_col.create_index([("status", 1), ("created", 1)])
+    workers_col.create_index("last_seen")
+except Exception as e:
+    print("Index error:", e, flush=True)
 
 rename_bot = Client(
     "RenameUploadBot",
@@ -74,10 +96,14 @@ rename_bot = Client(
 )
 
 user_states = {}
-upload_queue: asyncio.Queue = asyncio.Queue()
+upload_queue: asyncio.Queue = asyncio.Queue()  # jobs sent directly to this bot in private chat
 cancel_current_job = False
 active_task: asyncio.Task | None = None
 clean_words_cache: list[str] = []
+
+WORKER = {"id": None, "username": None}
+current_db_job = {"id": None}
+THUMB_SYNCED = {"at": 0.0}
 
 # Tracks active file progress for /stats without spamming message edits
 current_job_info = {
@@ -111,6 +137,7 @@ def make_transfer_progress_cb(file_name: str, stage_label: str, base_pct: float,
     return _cb
 
 
+# ---------------- CLEAN WORDS (shared through Mongo) ----------------
 def load_clean_words() -> list[str]:
     global clean_words_cache
     docs = clean_words_col.find({}, {"word": 1, "_id": 0})
@@ -148,6 +175,43 @@ def del_clean_word_db(word: str) -> bool:
 load_clean_words()
 
 
+# ---------------- THUMBNAIL (shared through Mongo) ----------------
+def store_thumb_in_db(path: str) -> float:
+    with open(path, "rb") as f:
+        data = f.read()
+    updated = time.time()
+    settings_col.update_one(
+        {"_id": "thumb"},
+        {"$set": {"data": Binary(data), "updated": updated}},
+        upsert=True,
+    )
+    return updated
+
+
+def sync_thumb_from_db():
+    doc = settings_col.find_one({"_id": "thumb"})
+    if not doc or not doc.get("data"):
+        return
+    updated = float(doc.get("updated", 0))
+    if updated > THUMB_SYNCED["at"] or not os.path.exists(DEFAULT_THUMB_PATH):
+        with open(DEFAULT_THUMB_PATH, "wb") as f:
+            f.write(bytes(doc["data"]))
+        THUMB_SYNCED["at"] = updated
+
+
+def refresh_shared_settings():
+    """Runs before every job so all workers use the same clean words + thumbnail."""
+    try:
+        load_clean_words()
+    except Exception as e:
+        print(f"[SETTINGS] clean words refresh failed: {e}", flush=True)
+    try:
+        sync_thumb_from_db()
+    except Exception as e:
+        print(f"[SETTINGS] thumb refresh failed: {e}", flush=True)
+
+
+# ---------------- NAME HELPERS ----------------
 def apply_clean_words_and_prefix(orig_name: str, fallback_ext: str = ".mkv") -> str:
     raw = re.sub(r'[\\/:*?"<>|]+', "", (orig_name or "")).strip()
     if not raw:
@@ -186,16 +250,113 @@ def format_uptime(seconds: float) -> str:
     return f"{hrs}h {mins}m"
 
 
+# ---------------- WORKER <-> SUPERVISOR (through Mongo) ----------------
+def heartbeat_sync(state: str):
+    """Reports this worker's state; extends the job lease; returns the DB job's status."""
+    now = time.time()
+    job_id = current_db_job["id"]
+    try:
+        ram_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+    except Exception:
+        ram_mb = 0.0
+    workers_col.update_one(
+        {"_id": WORKER["id"]},
+        {
+            "$set": {
+                "username": WORKER["username"],
+                "name": WORKER_NAME,
+                "state": state,
+                "job_id": job_id,
+                "file_name": current_job_info["file_name"],
+                "stage": current_job_info["stage"],
+                "percent": current_job_info["percent"],
+                "ram_mb": round(ram_mb, 1),
+                "ram_limit_mb": RAM_LIMIT_MB,
+                "started": BOT_START_TIME,
+                "last_seen": now,
+            },
+            "$setOnInsert": {"done": 0},
+        },
+        upsert=True,
+    )
+    if not job_id:
+        return None
+    jobs_col.update_one(
+        {"_id": job_id, "status": "processing", "worker": WORKER["id"]},
+        {"$set": {"lease_at": now, "percent": current_job_info["percent"], "stage": current_job_info["stage"]}},
+    )
+    doc = jobs_col.find_one({"_id": job_id}, {"status": 1})
+    return doc.get("status") if doc else None
+
+
+async def heartbeat_loop():
+    while True:
+        try:
+            busy = bool(current_db_job["id"]) or current_job_info["active"]
+            status = await asyncio.to_thread(heartbeat_sync, "busy" if busy else "idle")
+            # The supervisor cancelled the job we are working on.
+            if status == "cancelled" and active_task and not active_task.done():
+                active_task.cancel()
+        except Exception as e:
+            print(f"[HEARTBEAT ERROR] {type(e).__name__}: {e}", flush=True)
+        await asyncio.sleep(HEARTBEAT_SEC)
+
+
+def claim_job_sync():
+    now = time.time()
+    return jobs_col.find_one_and_update(
+        {"status": "queued"},
+        {
+            "$set": {
+                "status": "processing",
+                "worker": WORKER["id"],
+                "worker_username": WORKER["username"],
+                "claimed_at": now,
+                "lease_at": now,
+                "stage": "Claimed",
+                "percent": 0.0,
+            },
+            "$inc": {"attempts": 1},
+        },
+        sort=[("created", 1)],
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+def finish_db_job_sync(job_id: str, status: str, extra: dict | None = None):
+    update = {"status": status, "finished_at": time.time(), "notified": status == "cancelled"}
+    if extra:
+        update.update(extra)
+    # Only touch jobs that are still ours/processing (a supervisor cancel must not be overwritten).
+    res = jobs_col.update_one(
+        {"_id": job_id, "status": "processing", "worker": WORKER["id"]},
+        {"$set": update},
+    )
+    if res.modified_count and status == "done":
+        workers_col.update_one({"_id": WORKER["id"]}, {"$inc": {"done": 1}})
+
+
+async def finish_db_job(job_id, status: str, extra: dict | None = None):
+    if not job_id:
+        return
+    try:
+        await asyncio.to_thread(finish_db_job_sync, job_id, status, extra)
+    except Exception as e:
+        print(f"[JOB UPDATE ERROR] {type(e).__name__}: {e}", flush=True)
+
+
+# ---------------- COMMANDS ----------------
 @rename_bot.on_message(filters.private & filters.command("start"))
 async def start_cmd(client, message):
     user_states.pop(message.from_user.id, None)
     thumb_ok = os.path.exists(DEFAULT_THUMB_PATH)
     await message.reply_text(
-        "🎬 **Movie Rename & Upload Bot**\n\n"
+        "🎬 **Movie Rename & Upload Bot (worker)**\n\n"
         f"🏷️ **Prefix:** `{PREFIX.strip()}`\n"
         f"🧹 **Clean/Ban Words:** `{len(clean_words_cache)}` active\n"
         f"🖼️ **Permanent Thumb:** {'✅ Active' if thumb_ok else '❌ Not set (`/setthumb`)'}\n"
         f"📦 **Pending Queue:** `{upload_queue.qsize()}` files\n\n"
+        "This bot also takes files automatically from the supervisor queue.\n\n"
         "• `/addclean <word>` — ഒഴിവാക്കേണ്ട word ചേർക്കാൻ\n"
         "• `/delclean <word>` — Word നീക്കം ചെയ്യാൻ\n"
         "• `/cleanlist` — Clean words ലിസ്റ്റ് കാണാൻ\n"
@@ -214,8 +375,11 @@ async def addclean_cmd(client, message):
         await message.reply_text("ℹ️ ഉപയോഗം: `/addclean @MovieShopLinks` അല്ലെങ്കിൽ `/addclean CAMRip`")
         return
     word = parts[1].strip()
-    add_clean_word_db(word)
-    await message.reply_text(f"✅ **Clean word added:** `{word}` (Total: `{len(clean_words_cache)}`)")
+    await asyncio.to_thread(add_clean_word_db, word)
+    await message.reply_text(
+        f"✅ **Clean word added:** `{word}` (Total: `{len(clean_words_cache)}`)\n"
+        "All workers use this list."
+    )
 
 
 @rename_bot.on_message(filters.private & filters.command("delclean"))
@@ -225,7 +389,7 @@ async def delclean_cmd(client, message):
         await message.reply_text("ℹ️ ഉപയോഗം: `/delclean <word>`")
         return
     word = parts[1].strip()
-    removed = del_clean_word_db(word)
+    removed = await asyncio.to_thread(del_clean_word_db, word)
     if removed:
         await message.reply_text(f"🗑️ **Removed:** `{word}` (Total: `{len(clean_words_cache)}`)")
     else:
@@ -234,7 +398,7 @@ async def delclean_cmd(client, message):
 
 @rename_bot.on_message(filters.private & filters.command("cleanlist"))
 async def cleanlist_cmd(client, message):
-    load_clean_words()
+    await asyncio.to_thread(load_clean_words)
     if not clean_words_cache:
         await message.reply_text("🧹 നിലവിൽ clean/ban words ഒന്നും set ചെയ്തിട്ടില്ല.")
         return
@@ -247,7 +411,8 @@ async def status_cmd(client, message):
     thumb_ok = os.path.exists(DEFAULT_THUMB_PATH)
     await message.reply_text(
         "📊 **Bot Status**\n"
-        f"• Pending Queue: `{upload_queue.qsize()}` files\n"
+        f"• Worker: `@{WORKER['username']}`\n"
+        f"• Pending Queue (private): `{upload_queue.qsize()}` files\n"
         f"• Clean Words: `{len(clean_words_cache)}`\n"
         f"• Permanent Thumb: {'✅ Active' if thumb_ok else '❌ Not set'}\n"
         f"• Uptime: `{format_uptime(time.time() - BOT_START_TIME)}`"
@@ -258,7 +423,7 @@ async def status_cmd(client, message):
 async def stats_cmd(client, message):
     proc = psutil.Process(os.getpid())
     ram_mb = proc.memory_info().rss / (1024 * 1024)
-    ram_limit_pct = (ram_mb / RENDER_RAM_LIMIT_MB) * 100
+    ram_limit_pct = (ram_mb / RAM_LIMIT_MB) * 100
     cpu_pct = psutil.cpu_percent(interval=0.2)
     disk_free_mb = shutil.disk_usage(DOWNLOAD_DIR).free / (1024 * 1024)
 
@@ -274,7 +439,7 @@ async def stats_cmd(client, message):
     await message.reply_text(
         "🖥️ **Bot & Process Stats**\n\n"
         f"{job_section}"
-        f"- Bot RAM Usage: `{ram_mb:.1f} MB / {RENDER_RAM_LIMIT_MB:.0f} MB ({ram_limit_pct:.1f}%)`\n"
+        f"- Bot RAM Usage: `{ram_mb:.1f} MB / {RAM_LIMIT_MB:.0f} MB ({ram_limit_pct:.1f}%)`\n"
         f"- CPU Usage: `{cpu_pct:.1f}%`\n"
         f"- Temp Disk Free: `{disk_free_mb:.1f} MB`\n"
         f"- Queue Pending: `{upload_queue.qsize()} files`"
@@ -289,7 +454,7 @@ async def stop_cmd(client, message):
     cleared = 0
     while not upload_queue.empty():
         try:
-            job = upload_queue.get_nowait()
+            upload_queue.get_nowait()
             upload_queue.task_done()
             cleared += 1
         except asyncio.QueueEmpty:
@@ -347,8 +512,10 @@ async def receive_photo(client, message):
                 pass
 
         os.replace(downloaded_thumb, DEFAULT_THUMB_PATH)
+        # Share it with every other worker through Mongo.
+        THUMB_SYNCED["at"] = await asyncio.to_thread(store_thumb_in_db, DEFAULT_THUMB_PATH)
         user_states.pop(user_id, None)
-        await status_msg.edit_text("✅ **Permanent thumbnail save ആയി!**")
+        await status_msg.edit_text("✅ **Permanent thumbnail save ആയി!** (എല്ലാ workers-നും ബാധകം)")
     except Exception as e:
         cleanup_files(temp_new_thumb)
         await status_msg.edit_text(f"❌ Thumbnail save error: `{e}`")
@@ -376,7 +543,8 @@ async def enqueue_media(client, message):
     await message.reply_text(f"📥 **Queue-ൽ add ആയി (`#{pos}`):** `{final_name}`{size_note}")
 
 
-async def download_with_guard(source_msg, renamed_path: str, status_msg, new_name: str) -> str | None:
+# ---------------- DOWNLOAD / PROCESS ----------------
+async def download_with_guard(source_msg, renamed_path: str, say, new_name: str) -> str | None:
     last_err = None
     dl_cb = make_transfer_progress_cb(new_name, "Downloading (Rename & Fetch)", base_pct=10.0, span_pct=40.0)
 
@@ -389,7 +557,7 @@ async def download_with_guard(source_msg, renamed_path: str, status_msg, new_nam
 
         try:
             if attempt > 1:
-                await status_msg.edit_text(f"⬇️ **Retry ({attempt}/{MAX_DOWNLOAD_ATTEMPTS}):** `{new_name}`")
+                await say(f"⬇️ **Retry ({attempt}/{MAX_DOWNLOAD_ATTEMPTS}):** `{new_name}`")
                 await asyncio.sleep(3)
 
             downloaded = await asyncio.wait_for(
@@ -413,34 +581,65 @@ async def download_with_guard(source_msg, renamed_path: str, status_msg, new_nam
     return None
 
 
+async def fetch_source_message(client: Client, chat_id: int, msg_id: int):
+    """Loads the original file message from the group (every worker is a member of it)."""
+    try:
+        msg = await client.get_messages(chat_id, msg_id)
+    except Exception:
+        # After a restart the group may not be in the peer cache yet.
+        await client.get_chat(chat_id)
+        msg = await client.get_messages(chat_id, msg_id)
+    if not msg or getattr(msg, "empty", False) or not (msg.document or msg.video):
+        raise RuntimeError("Source message not found or it has no file (deleted?).")
+    return msg
+
+
 async def process_single_job(client: Client, job: dict):
     global cancel_current_job
     cancel_current_job = False
 
-    source_msg = job["source_msg"]
-    chat_id = job["reply_chat_id"]
+    db_job = job.get("db_job")
+    job_id = db_job["_id"] if db_job else None
     new_name = job["final_name"]
-    renamed_path = os.path.join(DOWNLOAD_DIR, f"{source_msg.id}_{new_name}")
+    chat_id = job.get("reply_chat_id")
+    source_msg = job.get("source_msg")
+    current_db_job["id"] = job_id
     thumb_path = DEFAULT_THUMB_PATH if os.path.exists(DEFAULT_THUMB_PATH) else None
 
     status_msg = None
+    renamed_path = None
+
+    async def say(text: str):
+        # Group jobs are silent: the supervisor reports the result.
+        if status_msg:
+            try:
+                await status_msg.edit_text(text)
+            except Exception:
+                pass
+
     try:
         update_job_progress(new_name, "Renamed & Preparing Download", 5.0, active=True)
-        status_msg = await client.send_message(chat_id, f"⬇️ **Download ചെയ്യുന്നു:** `{new_name}`")
 
-        downloaded = await download_with_guard(source_msg, renamed_path, status_msg, new_name)
+        if db_job:
+            source_msg = await fetch_source_message(client, db_job["chat_id"], db_job["msg_id"])
+            renamed_path = os.path.join(DOWNLOAD_DIR, f"g{db_job['msg_id']}_{new_name}")
+        else:
+            status_msg = await client.send_message(chat_id, f"⬇️ **Download ചെയ്യുന്നു:** `{new_name}`")
+            renamed_path = os.path.join(DOWNLOAD_DIR, f"{source_msg.id}_{new_name}")
+
+        downloaded = await download_with_guard(source_msg, renamed_path, say, new_name)
         if cancel_current_job:
-            if status_msg:
-                await status_msg.edit_text(f"🛑 Cancelled: `{new_name}`")
+            await say(f"🛑 Cancelled: `{new_name}`")
+            await finish_db_job(job_id, "cancelled")
             return
 
         if not downloaded or not os.path.exists(downloaded):
-            if status_msg:
-                await status_msg.edit_text(f"❌ Download failed: `{new_name}`")
+            await say(f"❌ Download failed: `{new_name}`")
+            await finish_db_job(job_id, "failed", {"error": "Download failed"})
             return
 
         update_job_progress(new_name, "Uploading to DB Channel", 50.0, active=True)
-        await status_msg.edit_text(f"⬆️ **DB Channel-ലേക്ക് upload ചെയ്യുന്നു:** `{new_name}`")
+        await say(f"⬆️ **DB Channel-ലേക്ക് upload ചെയ്യുന്നു:** `{new_name}`")
 
         ul_cb = make_transfer_progress_cb(new_name, "Uploading to DB Channel", base_pct=50.0, span_pct=45.0)
         sent_msg = await client.send_document(
@@ -456,67 +655,108 @@ async def process_single_job(client: Client, job: dict):
         doc = sent_msg.document
         if doc:
             title_clean = os.path.splitext(new_name)[0]
-            files_col.update_one(
-                {"file_unique_id": doc.file_unique_id},
-                {
-                    "$set": {
-                        "file_id": doc.file_id,
-                        "file_unique_id": doc.file_unique_id,
-                        "title": title_clean,
-                        "file_name": new_name,
-                        "file_size": doc.file_size or 0,
-                        "db_channel_id": DB_CHANNEL_ID,
-                        "db_message_id": sent_msg.id,
-                    }
-                },
-                upsert=True,
+            await asyncio.to_thread(
+                lambda: files_col.update_one(
+                    {"file_unique_id": doc.file_unique_id},
+                    {
+                        "$set": {
+                            "file_id": doc.file_id,
+                            "file_unique_id": doc.file_unique_id,
+                            "title": title_clean,
+                            "file_name": new_name,
+                            "file_size": doc.file_size or 0,
+                            "db_channel_id": DB_CHANNEL_ID,
+                            "db_message_id": sent_msg.id,
+                        }
+                    },
+                    upsert=True,
+                )
             )
 
         update_job_progress(new_name, "Completed", 100.0, active=True)
-        await status_msg.edit_text(
+        await say(
             f"✅ **Done:** `{new_name}`\n"
             f"🖼️ **Thumb:** {'Permanent thumb applied' if thumb_path else 'None'}\n"
             f"🗄️ **DB Indexed**"
         )
+        await finish_db_job(job_id, "done", {"final_name": new_name, "db_message_id": sent_msg.id})
     except asyncio.CancelledError:
-        if status_msg:
-            try:
-                await status_msg.edit_text(f"🛑 Cancelled: `{new_name}`")
-            except Exception:
-                pass
+        await say(f"🛑 Cancelled: `{new_name}`")
+        await finish_db_job(job_id, "cancelled")
     except Exception as e:
-        if status_msg:
-            try:
-                await status_msg.edit_text(f"❌ **Error (`{new_name}`):** `{type(e).__name__}: {e}`")
-            except Exception:
-                pass
+        err_text = f"{type(e).__name__}: {e}"
+        print(f"[JOB ERROR] {new_name}: {err_text}", flush=True)
+        await say(f"❌ **Error (`{new_name}`):** `{err_text}`")
+        await finish_db_job(job_id, "failed", {"error": err_text[:300]})
     finally:
         cleanup_files(renamed_path)
         cancel_current_job = False
+        current_db_job["id"] = None
         reset_job_progress()
 
 
 async def worker_loop(client: Client):
     global active_task
     while True:
-        job = await upload_queue.get()
+        job = None
+        local = False
         try:
+            if not upload_queue.empty():
+                job = upload_queue.get_nowait()
+                local = True
+            else:
+                db_job = await asyncio.to_thread(claim_job_sync)
+                if db_job:
+                    await asyncio.to_thread(refresh_shared_settings)
+                    ext = ".mp4" if db_job.get("kind") == "video" else ".mkv"
+                    job = {
+                        "db_job": db_job,
+                        "reply_chat_id": db_job.get("chat_id"),
+                        "final_name": apply_clean_words_and_prefix(db_job.get("file_name") or "movie", ext),
+                    }
+        except Exception as e:
+            print(f"[QUEUE ERROR] {type(e).__name__}: {e}", flush=True)
+            await asyncio.sleep(5)
+            continue
+
+        if not job:
+            await asyncio.sleep(POLL_SEC)
+            continue
+
+        try:
+            if local:
+                await asyncio.to_thread(refresh_shared_settings)
             active_task = asyncio.create_task(process_single_job(client, job))
             await active_task
+        except Exception as e:
+            print(f"[WORKER LOOP ERROR] {type(e).__name__}: {e}", flush=True)
         finally:
             active_task = None
-            upload_queue.task_done()
+            if local:
+                upload_queue.task_done()
 
 
 async def main():
     await rename_bot.start()
+    me = await rename_bot.get_me()
+    WORKER["id"] = me.id
+    WORKER["username"] = me.username
+    await asyncio.to_thread(sync_thumb_from_db)
+    await asyncio.to_thread(heartbeat_sync, "idle")
+
     worker_task = asyncio.create_task(worker_loop(rename_bot))
-    print("🚀 Rename & Upload Bot running...")
+    heartbeat_task = asyncio.create_task(heartbeat_loop())
+    print(f"🚀 Rename worker @{me.username} running...", flush=True)
     try:
         await asyncio.Event().wait()
     finally:
         worker_task.cancel()
+        heartbeat_task.cancel()
+        try:
+            await asyncio.to_thread(heartbeat_sync, "offline")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    loop.run_until_complete(main())
