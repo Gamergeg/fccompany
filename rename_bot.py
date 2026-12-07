@@ -294,7 +294,6 @@ async def heartbeat_loop():
         try:
             busy = bool(current_db_job["id"]) or current_job_info["active"]
             status = await asyncio.to_thread(heartbeat_sync, "busy" if busy else "idle")
-            # The supervisor cancelled the job we are working on.
             if status == "cancelled" and active_task and not active_task.done():
                 active_task.cancel()
         except Exception as e:
@@ -327,7 +326,6 @@ def finish_db_job_sync(job_id: str, status: str, extra: dict | None = None):
     update = {"status": status, "finished_at": time.time(), "notified": status == "cancelled"}
     if extra:
         update.update(extra)
-    # Only touch jobs that are still ours/processing (a supervisor cancel must not be overwritten).
     res = jobs_col.update_one(
         {"_id": job_id, "status": "processing", "worker": WORKER["id"]},
         {"$set": update},
@@ -512,7 +510,6 @@ async def receive_photo(client, message):
                 pass
 
         os.replace(downloaded_thumb, DEFAULT_THUMB_PATH)
-        # Share it with every other worker through Mongo.
         THUMB_SYNCED["at"] = await asyncio.to_thread(store_thumb_in_db, DEFAULT_THUMB_PATH)
         user_states.pop(user_id, None)
         await status_msg.edit_text("✅ **Permanent thumbnail save ആയി!** (എല്ലാ workers-നും ബാധകം)")
@@ -581,12 +578,52 @@ async def download_with_guard(source_msg, renamed_path: str, say, new_name: str)
     return None
 
 
+async def download_by_file_id_with_guard(
+    client: Client,
+    file_id: str,
+    renamed_path: str,
+    new_name: str,
+) -> str | None:
+    last_err = None
+    dl_cb = make_transfer_progress_cb(new_name, "Downloading (Rename & Fetch)", base_pct=10.0, span_pct=40.0)
+
+    for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
+        if cancel_current_job:
+            return None
+
+        cleanup_files(renamed_path)
+        update_job_progress(new_name, f"Downloading (Attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS})", 10.0, active=True)
+
+        try:
+            if attempt > 1:
+                await asyncio.sleep(3)
+
+            downloaded = await asyncio.wait_for(
+                client.download_media(file_id, file_name=renamed_path, progress=dl_cb),
+                timeout=DOWNLOAD_TIMEOUT_SEC,
+            )
+            if downloaded and os.path.exists(downloaded):
+                update_job_progress(new_name, "Downloaded & Renamed", 50.0, active=True)
+                return downloaded
+        except asyncio.TimeoutError:
+            last_err = TimeoutError(f"Download timed out after {DOWNLOAD_TIMEOUT_SEC}s")
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            last_err = err
+            if "ConnectionResetError" in repr(err) or "Session stopped" in str(err):
+                await asyncio.sleep(2)
+
+    if last_err:
+        raise last_err
+    return None
+
+
 async def fetch_source_message(client: Client, chat_id: int, msg_id: int):
-    """Loads the original file message from the group (every worker is a member of it)."""
+    """Loads the original file message from the chat/group if file_id isn't stored."""
     try:
         msg = await client.get_messages(chat_id, msg_id)
     except Exception:
-        # After a restart the group may not be in the peer cache yet.
         await client.get_chat(chat_id)
         msg = await client.get_messages(chat_id, msg_id)
     if not msg or getattr(msg, "empty", False) or not (msg.document or msg.video):
@@ -610,7 +647,6 @@ async def process_single_job(client: Client, job: dict):
     renamed_path = None
 
     async def say(text: str):
-        # Group jobs are silent: the supervisor reports the result.
         if status_msg:
             try:
                 await status_msg.edit_text(text)
@@ -621,13 +657,18 @@ async def process_single_job(client: Client, job: dict):
         update_job_progress(new_name, "Renamed & Preparing Download", 5.0, active=True)
 
         if db_job:
-            source_msg = await fetch_source_message(client, db_job["chat_id"], db_job["msg_id"])
+            file_id = db_job.get("file_id")
             renamed_path = os.path.join(DOWNLOAD_DIR, f"g{db_job['msg_id']}_{new_name}")
+            if file_id:
+                downloaded = await download_by_file_id_with_guard(client, file_id, renamed_path, new_name)
+            else:
+                source_msg = await fetch_source_message(client, db_job["chat_id"], db_job["msg_id"])
+                downloaded = await download_with_guard(source_msg, renamed_path, say, new_name)
         else:
             status_msg = await client.send_message(chat_id, f"⬇️ **Download ചെയ്യുന്നു:** `{new_name}`")
             renamed_path = os.path.join(DOWNLOAD_DIR, f"{source_msg.id}_{new_name}")
+            downloaded = await download_with_guard(source_msg, renamed_path, say, new_name)
 
-        downloaded = await download_with_guard(source_msg, renamed_path, say, new_name)
         if cancel_current_job:
             await say(f"🛑 Cancelled: `{new_name}`")
             await finish_db_job(job_id, "cancelled")
