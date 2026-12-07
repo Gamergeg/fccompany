@@ -1,4 +1,4 @@
-kurigram
-pymongo
+pyrogram
 tgcrypto
+pymongo
 psutil
